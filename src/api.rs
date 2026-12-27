@@ -159,6 +159,23 @@ impl Client {
         Ok(())
     }
 
+    /// Delete a memo by its resource name (`memos/<id>`).
+    pub fn delete_memo(&self, name: &str) -> Result<()> {
+        if !name.starts_with("memos/") {
+            bail!("メモ名が不正です: {name}");
+        }
+        let resp = self
+            .http
+            .delete(format!("{}/api/{}", self.host, name))
+            .bearer_auth(&self.token)
+            .send()
+            .context("接続に失敗（削除）")?;
+        if !resp.status().is_success() {
+            bail!("HTTP {} : 削除", resp.status());
+        }
+        Ok(())
+    }
+
     /// One page of the unfiltered listing, newest first.
     /// Returns the memos and the token of the next page, if there is one.
     /// The server's time filters are not used: they answer HTTP 400 on the target release.

@@ -4,6 +4,9 @@ use serde::Deserialize;
 /// A memo as returned by `GET /api/memos`. Only the fields this app uses are listed.
 #[derive(Debug, Deserialize, Clone)]
 pub struct Memo {
+    /// Resource name, `memos/<id>`. Used to delete the memo.
+    #[serde(default)]
+    pub name: String,
     #[serde(default)]
     pub content: String,
     /// `users/<id>` of the author.

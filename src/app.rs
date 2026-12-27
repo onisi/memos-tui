@@ -52,6 +52,7 @@ const HELP: &str = "\
 メモ欄
   ↑ ↓               1 件ずつ移動      PgUp / PgDn  前後の日へ移動
   （選ぶと、カレンダーもそのメモの日に移ります）
+  D                 削除（確認して y で確定、他のキーで取消）
 
 検索・フィルター
   /                 本文の語で検索（空の Enter で解除）
@@ -134,6 +135,8 @@ pub struct App {
     help: bool,
     /// Set by `N`: the day and display time (RFC 3339) the next post should get.
     insert_at: Option<(NaiveDate, String)>,
+    /// Memo name waiting for confirmation after `D`. Any key but `y` cancels.
+    pending_delete: Option<String>,
     /// Indices into `source()`, in display order (days newest first, then time). Rebuilt on change.
     order: Vec<usize>,
     /// Selected memo as an index into `source()`. Stays valid when pages are appended.
@@ -179,6 +182,7 @@ impl App {
             input: None,
             help: false,
             insert_at: None,
+            pending_delete: None,
             order: Vec::new(),
             sel: None,
             want: WANT_ITEMS,
@@ -646,6 +650,44 @@ impl App {
         }
     }
 
+    /// `D`: ask before deleting the selected memo.
+    fn ask_delete(&mut self) {
+        let Some(m) = self.selected_memo() else {
+            self.status = "削除するメモがありません".into();
+            return;
+        };
+        if m.name.is_empty() {
+            self.status = "このメモは ID が分からないため削除できません".into();
+            return;
+        }
+        let name = m.name.clone();
+        let preview: String = m.content.lines().next().unwrap_or("").chars().take(30).collect();
+        self.status = format!("「{preview}」を削除します。y で確定、他のキーで取消");
+        self.pending_delete = Some(name);
+    }
+
+    /// Delete the memo confirmed with `y`, then drop it from every list and keep the cursor nearby.
+    fn delete_memo(&mut self, name: String) {
+        let pos = self.sel_pos();
+        match self.client.delete_memo(&name) {
+            Ok(()) => {
+                self.feed.retain(|m| m.name != name);
+                self.view_memos.retain(|m| m.name != name);
+                self.search_memos.retain(|m| m.name != name);
+                self.rebuild_order();
+                let n = self.order.len();
+                if n == 0 {
+                    self.sel = None;
+                } else {
+                    self.select_pos(pos.min(n - 1));
+                }
+                self.update_status();
+                self.status = format!("削除しました | {}", self.status);
+            }
+            Err(e) => self.status = format!("削除に失敗: {e:#}"),
+        }
+    }
+
     /// After the tag filter changes: rebuild, then place the cursor.
     fn apply_tag_change(&mut self) {
         self.rebuild_order();
@@ -687,6 +729,15 @@ impl App {
         }
         if self.input.is_some() {
             self.handle_input(key);
+            return Flow::Continue;
+        }
+        // A pending delete takes the next key: `y` confirms, anything else cancels.
+        if let Some(name) = self.pending_delete.take() {
+            if key.code == KeyCode::Char('y') {
+                self.delete_memo(name);
+            } else {
+                self.status = "削除を取り消しました".into();
+            }
             return Flow::Continue;
         }
         match key.code {
@@ -839,6 +890,10 @@ impl App {
     }
 
     fn key_memos(&mut self, code: KeyCode) {
+        if code == KeyCode::Char('D') {
+            self.ask_delete();
+            return;
+        }
         // Ask the background loader to stay ahead of the cursor.
         if matches!(code, KeyCode::Down | KeyCode::Char('j') | KeyCode::PageDown) {
             self.want = self.sel_pos() + PREFETCH_AHEAD;
