@@ -1,6 +1,7 @@
 mod api;
 mod app;
 mod model;
+mod views;
 
 use anyhow::{Context, Result};
 use ratatui_image::picker::Picker;

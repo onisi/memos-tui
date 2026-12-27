@@ -6,6 +6,9 @@ use serde::Deserialize;
 pub struct Memo {
     #[serde(default)]
     pub content: String,
+    /// `users/<id>` of the author.
+    #[serde(default)]
+    pub creator: Option<String>,
     #[serde(default, rename = "createTime")]
     pub create_time: Option<String>,
     #[serde(default, rename = "displayTime")]
@@ -40,14 +43,6 @@ impl Memo {
         DateTime::parse_from_rfc3339(s)
             .ok()
             .map(|t| t.with_timezone(&Local))
-    }
-
-    /// Creation time as Unix seconds (used to stop paging early).
-    pub fn created_secs(&self) -> Option<i64> {
-        self.create_time
-            .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.timestamp())
     }
 
     /// Tags written in the body as `#name` (no duplicates, in order of appearance).
