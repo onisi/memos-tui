@@ -4,7 +4,7 @@ mod model;
 mod views;
 
 use anyhow::{Context, Result};
-use ratatui_image::picker::Picker;
+use ratatui_image::picker::{Picker, ProtocolType};
 
 fn main() -> Result<()> {
     let host = std::env::var("MEMOS_HOST").unwrap_or_else(|_| "https://memos.nkonlab.net".into());
@@ -13,7 +13,14 @@ fn main() -> Result<()> {
     let client = api::Client::new(&host, &token)?;
 
     // 端末の画像プロトコル（kitty / iTerm2 / sixel など）は、代替画面に入る前に問い合わせる。
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)));
+    // MEMOS_IMAGE=half draws images with half-block characters: slower-looking but never garbles.
+    let picker = if std::env::var("MEMOS_IMAGE").is_ok_and(|v| v == "half") {
+        let mut p = Picker::from_fontsize((8, 16));
+        p.set_protocol_type(ProtocolType::Halfblocks);
+        p
+    } else {
+        Picker::from_query_stdio().unwrap_or_else(|_| Picker::from_fontsize((8, 16)))
+    };
 
     let mut terminal = ratatui::init();
     let result = app::App::new(client, picker).run(&mut terminal);

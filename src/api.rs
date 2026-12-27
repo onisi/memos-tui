@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::model::{Attachment, Memo};
 
@@ -18,6 +18,31 @@ struct ListResponse {
 struct StatsResponse {
     #[serde(default, rename = "tagCounts")]
     tag_counts: HashMap<String, usize>,
+}
+
+#[derive(Deserialize)]
+struct ViewsResponse {
+    #[serde(default, rename = "memoViews")]
+    memo_views: Vec<ServerView>,
+}
+
+/// A saved view as the server stores it (Web の「ビュー」画面で作ったもの).
+#[derive(Deserialize)]
+struct ServerView {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    filter: String,
+}
+
+/// Body of `POST /api/memos`.
+#[derive(Serialize)]
+struct NewMemo<'a> {
+    content: &'a str,
+    visibility: &'static str,
+    /// RFC 3339 display time; sets where the memo sorts. Omitted means "now".
+    #[serde(rename = "displayTime", skip_serializing_if = "Option::is_none")]
+    display_time: Option<&'a str>,
 }
 
 #[derive(Clone)]
@@ -82,6 +107,58 @@ impl Client {
         self.fetch_filter(filter)
     }
 
+    /// The user id, taken from the `creator` field of the newest memo (`users/N` → `N`).
+    fn user_id(&self) -> Result<String> {
+        let page: ListResponse = self
+            .get(&format!("{}/api/memos?pageSize=1", self.host))?
+            .json()?;
+        let creator = page
+            .memos
+            .first()
+            .and_then(|m| m.creator.clone())
+            .context("作成者の情報（creator）が取得できません")?;
+        Ok(creator.rsplit('/').next().unwrap_or("").to_string())
+    }
+
+    /// Saved views stored on the server, as (title, filter) pairs.
+    pub fn fetch_server_views(&self) -> Result<Vec<(String, String)>> {
+        let user = self.user_id()?;
+        let resp: ViewsResponse = self
+            .get(&format!("{}/api/users/{}/views", self.host, user))?
+            .json()?;
+        Ok(resp
+            .memo_views
+            .into_iter()
+            .filter(|v| !v.filter.is_empty())
+            .map(|v| (v.title, v.filter))
+            .collect())
+    }
+
+    /// Memos whose body contains `text` (case-sensitive: this is the server's `contains`).
+    pub fn fetch_search(&self, text: &str) -> Result<Vec<Memo>> {
+        let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
+        self.fetch_filter(&format!("content.contains(\"{escaped}\")"))
+    }
+
+    /// Post a new private memo.
+    pub fn create_memo(&self, content: &str, display_time: Option<&str>) -> Result<()> {
+        let resp = self
+            .http
+            .post(format!("{}/api/memos", self.host))
+            .bearer_auth(&self.token)
+            .json(&NewMemo {
+                content,
+                visibility: "PRIVATE",
+                display_time,
+            })
+            .send()
+            .context("接続に失敗（投稿）")?;
+        if !resp.status().is_success() {
+            bail!("HTTP {} : 投稿", resp.status());
+        }
+        Ok(())
+    }
+
     /// One page of the unfiltered listing, newest first.
     /// Returns the memos and the token of the next page, if there is one.
     /// The server's time filters are not used: they answer HTTP 400 on the target release.
@@ -100,19 +177,10 @@ impl Client {
     }
 
     /// Tag counts over all memos, from the user's stats (one small request).
-    /// The user id is taken from the `creator` field of the newest memo.
     pub fn fetch_tags(&self) -> Result<Vec<(String, usize)>> {
-        let page: ListResponse = self
-            .get(&format!("{}/api/memos?pageSize=1", self.host))?
-            .json()?;
-        let creator = page
-            .memos
-            .first()
-            .and_then(|m| m.creator.clone())
-            .context("作成者の情報（creator）が取得できません")?;
-        let user_id = creator.rsplit('/').next().unwrap_or("").to_string();
+        let user = self.user_id()?;
         let stats: StatsResponse = self
-            .get(&format!("{}/api/users/{}:getStats", self.host, user_id))?
+            .get(&format!("{}/api/users/{}:getStats", self.host, user))?
             .json()?;
         let mut tags: Vec<(String, usize)> = stats.tag_counts.into_iter().collect();
         tags.sort_by(|a, b| a.0.cmp(&b.0));

@@ -10,7 +10,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::Line,
-    widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap},
     DefaultTerminal, Frame,
 };
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol, StatefulImage};
@@ -24,9 +24,48 @@ const WANT_ITEMS: usize = 60;
 /// How far below the cursor the feed is kept loaded.
 const PREFETCH_AHEAD: usize = 40;
 /// Longest side of a decoded image before it is handed to the terminal renderer.
-const MAX_IMAGE_PX: u32 = 1200;
+const MAX_IMAGE_PX: u32 = 800;
 /// The image is drawn only after the selection has rested this long, so quick moves stay smooth.
 const IMAGE_SETTLE: Duration = Duration::from_millis(250);
+
+/// Text a new memo starts with: the default tag, then a line for the body.
+const COMPOSE_START: &str = "#TUI\n";
+
+/// Key reference shown by `h`.
+const HELP: &str = "\
+移動・欄
+  Tab / Shift+Tab   欄を順に切り替え（カレンダー → ビュー → タグ → メモ）
+  ] [               前日 / 翌日        } {  前月 / 翌月        t  今日
+
+カレンダー欄
+  ↑ ↓ ← →           日を移動          PgUp / PgDn  月を移動
+  Enter             その日の一覧を表示
+
+ビュー欄
+  ↑ ↓               選択              Enter  表示
+  x                 ビュー・検索を解除
+
+タグ欄
+  ↑ ↓               選択              Space / Enter  チェックを付ける・外す
+  x                 チェックを全部外す
+
+メモ欄
+  ↑ ↓               1 件ずつ移動      PgUp / PgDn  前後の日へ移動
+  （選ぶと、カレンダーもそのメモの日に移ります）
+
+検索・フィルター
+  /                 本文の語で検索（空の Enter で解除）
+  :                 フィルター式で絞り込み（例: has_image、tag in [\"TUI\"]）
+  g                 いまの検索・ビューを含めて再取得
+
+新規メモ
+  n                 新規作成（今日の日付）
+  N                 選択中のメモの直前に挿入
+  Enter 改行   Ctrl+S 投稿   Esc 取消（編集中）
+
+その他
+  h                 この一覧を表示（どのキーでも閉じます）
+  q / Esc           終了";
 
 /// One page of the unfiltered listing, with the next page token.
 type PageResult = anyhow::Result<(Vec<Memo>, Option<String>)>;
@@ -40,6 +79,26 @@ enum Focus {
     Views,
     Tags,
     Memos,
+}
+
+/// What the text input is for.
+#[derive(Clone, Copy, PartialEq)]
+enum InputKind {
+    /// One line in the footer; Enter runs a keyword search (`/`).
+    Search,
+    /// One line in the footer; Enter runs a Memos filter expression (`:`).
+    Filter,
+    /// Multi-line text in the detail pane; Ctrl+S posts it.
+    Compose,
+}
+
+/// The active search, kept so that `g` can run it again.
+#[derive(Clone)]
+enum Search {
+    /// Body text containing this word.
+    Keyword(String),
+    /// A Memos filter expression, as typed.
+    Expr(String),
 }
 
 #[derive(PartialEq)]
@@ -66,6 +125,15 @@ pub struct App {
     fetching: Option<Receiver<PageResult>>,
     /// Memos of the active view, across all dates.
     view_memos: Vec<Memo>,
+    /// Active search and its results, across all dates.
+    search: Option<Search>,
+    search_memos: Vec<Memo>,
+    /// Text being typed, if any.
+    input: Option<(InputKind, String)>,
+    /// The key reference overlay is open.
+    help: bool,
+    /// Set by `N`: the day and display time (RFC 3339) the next post should get.
+    insert_at: Option<(NaiveDate, String)>,
     /// Indices into `source()`, in display order (days newest first, then time). Rebuilt on change.
     order: Vec<usize>,
     /// Selected memo as an index into `source()`. Stays valid when pages are appended.
@@ -77,7 +145,7 @@ pub struct App {
     tag_cursor: usize,
     /// Checked tags. A memo is shown when it has at least one of them; empty means all.
     chosen: BTreeSet<String>,
-    /// Saved views from `~/.config/memos-tui/views.toml`.
+    /// Saved views (from the server; views.toml when the server cannot be read).
     views: Vec<views::View>,
     view_cursor: usize,
     /// Index into `views` while a view is shown instead of the day list.
@@ -106,6 +174,11 @@ impl App {
             feed_token: None,
             fetching: None,
             view_memos: Vec::new(),
+            search: None,
+            search_memos: Vec::new(),
+            input: None,
+            help: false,
+            insert_at: None,
             order: Vec::new(),
             sel: None,
             want: WANT_ITEMS,
@@ -162,22 +235,31 @@ impl App {
     // ------------------------------------------------------------------
     // State
 
-    /// The data the middle column shows: the active view, or the whole feed.
+    /// The data the middle column shows: search results, a view, or the whole feed.
     fn source(&self) -> &[Memo] {
-        match self.active_view {
-            Some(_) => self.view_memos.as_slice(),
-            None => self.feed.as_slice(),
+        if self.search.is_some() {
+            self.search_memos.as_slice()
+        } else {
+            match self.active_view {
+                Some(_) => self.view_memos.as_slice(),
+                None => self.feed.as_slice(),
+            }
         }
+    }
+
+    /// True when the middle column is the day list (not a search or a view).
+    fn uses_feed(&self) -> bool {
+        self.search.is_none() && self.active_view.is_none()
     }
 
     /// Rebuild `order`: filter by anchor day and tags, then sort newest day first.
     fn rebuild_order(&mut self) {
-        let in_view = self.active_view.is_some();
+        let flat = !self.uses_feed();
         let date = self.date;
         let chosen = &self.chosen;
         let src = self.source();
         let mut idx: Vec<usize> = (0..src.len())
-            .filter(|&i| in_view || src[i].local_date().is_some_and(|d| d <= date))
+            .filter(|&i| flat || src[i].local_date().is_some_and(|d| d <= date))
             .filter(|&i| chosen.is_empty() || src[i].tags().iter().any(|t| chosen.contains(t)))
             .collect();
         idx.sort_by(|&a, &b| {
@@ -295,7 +377,7 @@ impl App {
 
     /// Keep the feed loaded until the list reaches `want`.
     fn top_up(&mut self) {
-        if self.active_view.is_some() || self.feed_end || self.fetching.is_some() {
+        if !self.uses_feed() || self.feed_end || self.fetching.is_some() {
             return;
         }
         if self.order.len() < self.want {
@@ -323,7 +405,7 @@ impl App {
                     }
                 }
                 self.fetching = None;
-                if self.active_view.is_none() {
+                if self.uses_feed() {
                     self.rebuild_order();
                     if was_empty {
                         self.reanchor();
@@ -382,20 +464,28 @@ impl App {
 
     fn update_status(&mut self) {
         let n = self.order.len();
-        self.status = match self.active_view {
-            Some(i) => {
-                let name = self.views.get(i).map(|v| v.name.as_str()).unwrap_or("");
-                format!("ビュー「{name}」 {n} 件")
-            }
-            None => {
-                let more = if self.feed_end {
-                    ""
-                } else if self.fetching.is_some() {
-                    "（取得中…）"
-                } else {
-                    "（↓キーでさらに取得）"
-                };
-                format!("{n} 件{more}")
+        self.status = if let Some(spec) = &self.search {
+            let label = match spec {
+                Search::Keyword(t) => format!("検索「{t}」"),
+                Search::Expr(e) => format!("フィルター「{e}」"),
+            };
+            format!("{label} {n} 件")
+        } else {
+            match self.active_view {
+                Some(i) => {
+                    let name = self.views.get(i).map(|v| v.name.as_str()).unwrap_or("");
+                    format!("ビュー「{name}」 {n} 件")
+                }
+                None => {
+                    let more = if self.feed_end {
+                        ""
+                    } else if self.fetching.is_some() {
+                        "（取得中…）"
+                    } else {
+                        "（↓キーでさらに取得）"
+                    };
+                    format!("{n} 件{more}")
+                }
             }
         };
     }
@@ -408,20 +498,34 @@ impl App {
         self.update_status();
     }
 
-    /// Full refresh (`g`, and at startup): feed, tags, views file, active view.
+    /// Full refresh (`g`, after posting, and at startup): feed, tags, views, and the current search or view.
     fn refresh(&mut self) {
         self.reset_feed();
         let mut notices = Vec::new();
         if let Some(n) = self.load_tags() {
             notices.push(n);
         }
-        match views::load() {
-            Ok(v) => self.views = v,
-            Err(e) => notices.push(format!("ビューの読込に失敗: {e:#}")),
+        // Views saved on the server (the Web 画面と同じもの). views.toml is only a fallback.
+        match self.client.fetch_server_views() {
+            Ok(list) => {
+                self.views = list
+                    .into_iter()
+                    .map(|(name, filter)| views::View { name, filter })
+                    .collect();
+            }
+            Err(e) => {
+                notices.push(format!("サーバーのビュー取得に失敗（views.toml を使用）: {e:#}"));
+                match views::load() {
+                    Ok(v) => self.views = v,
+                    Err(e2) => notices.push(format!("ビューの読込に失敗: {e2:#}")),
+                }
+            }
         }
-        match self.active_view {
-            Some(i) => self.activate_view(i),
-            None => self.reload_day(),
+        match (self.search.clone(), self.active_view) {
+            (Some(Search::Keyword(t)), _) => self.run_search(&t),
+            (Some(Search::Expr(e)), _) => self.run_expr(&e),
+            (None, Some(i)) => self.activate_view(i),
+            (None, None) => self.reload_day(),
         }
         if !notices.is_empty() {
             self.status = notices.join(" | ");
@@ -433,6 +537,8 @@ impl App {
         self.cal = date;
         self.active_view = None;
         self.view_memos.clear();
+        self.search = None;
+        self.search_memos.clear();
         self.reload_day();
     }
 
@@ -446,11 +552,97 @@ impl App {
             Ok(items) => {
                 self.view_memos = items;
                 self.active_view = Some(i);
+                self.search = None;
+                self.search_memos.clear();
                 self.rebuild_order();
                 self.select_pos(0);
                 self.update_status();
             }
             Err(e) => self.status = format!("ビューの取得に失敗: {e:#}"),
+        }
+    }
+
+    /// Run a keyword search over all memos. An empty text clears the search.
+    fn run_search(&mut self, text: &str) {
+        if text.is_empty() {
+            self.clear_search();
+            return;
+        }
+        self.status = format!("検索「{text}」を取得中...");
+        match self.client.fetch_search(text) {
+            Ok(items) => self.apply_search(Search::Keyword(text.to_string()), items),
+            Err(e) => self.status = format!("検索に失敗: {e:#}"),
+        }
+    }
+
+    /// Run a Memos filter expression (CEL, as in the Web views) over all memos.
+    /// An empty text clears the search. An invalid expression shows the server's error.
+    fn run_expr(&mut self, text: &str) {
+        if text.is_empty() {
+            self.clear_search();
+            return;
+        }
+        self.status = format!("フィルター「{text}」を取得中...");
+        match self.client.fetch_view(text) {
+            Ok(items) => self.apply_search(Search::Expr(text.to_string()), items),
+            Err(e) => self.status = format!("フィルターが通りません: {e:#}"),
+        }
+    }
+
+    fn apply_search(&mut self, spec: Search, items: Vec<Memo>) {
+        self.search_memos = items;
+        self.search = Some(spec);
+        self.active_view = None;
+        self.view_memos.clear();
+        self.rebuild_order();
+        self.select_pos(0);
+        self.update_status();
+    }
+
+    fn clear_search(&mut self) {
+        self.search = None;
+        self.search_memos.clear();
+        self.reload_day();
+    }
+
+    /// `N`: compose a memo that sorts just before the selected memo.
+    fn begin_insert(&mut self) {
+        let Some(m) = self.selected_memo() else {
+            self.status = "挿入先のメモがありません".into();
+            return;
+        };
+        let (Some(ts), Some(day)) = (m.timestamp(), m.local_date()) else {
+            self.status = "挿入先の時刻が分かりません".into();
+            return;
+        };
+        // One second earlier than the selected memo, in UTC for the API.
+        let before = (ts - chrono::Duration::seconds(1))
+            .with_timezone(&chrono::Utc)
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        self.insert_at = Some((day, before));
+        self.input = Some((InputKind::Compose, COMPOSE_START.to_string()));
+    }
+
+    /// Post a new memo, then reload so it shows up: on today's list, or on the day it was inserted into.
+    fn post(&mut self, text: String) {
+        // Nothing typed beyond the default tag counts as empty.
+        if text.trim().is_empty() || text.trim() == COMPOSE_START.trim() {
+            self.status = "空のメモは投稿しません".into();
+            return;
+        }
+        let insert = self.insert_at.take();
+        let display = insert.as_ref().map(|(_, t)| t.as_str());
+        match self.client.create_memo(&text, display) {
+            Ok(()) => {
+                let day = insert
+                    .as_ref()
+                    .map(|(d, _)| *d)
+                    .unwrap_or_else(|| Local::now().date_naive());
+                self.go(day);
+                self.refresh();
+                self.status = format!("投稿しました | {}", self.status);
+            }
+            Err(e) => self.status = format!("投稿に失敗: {e:#}"),
         }
     }
 
@@ -488,8 +680,30 @@ impl App {
     // Keys
 
     fn handle_key(&mut self, key: KeyEvent) -> Flow {
+        // The key reference is closed by any key.
+        if self.help {
+            self.help = false;
+            return Flow::Continue;
+        }
+        if self.input.is_some() {
+            self.handle_input(key);
+            return Flow::Continue;
+        }
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => return Flow::Quit,
+            KeyCode::Char('/') => {
+                let text = match &self.search {
+                    Some(Search::Keyword(t)) => t.clone(),
+                    _ => String::new(),
+                };
+                self.input = Some((InputKind::Search, text));
+            }
+            KeyCode::Char(':') => self.input = Some((InputKind::Filter, String::new())),
+            KeyCode::Char('n') => {
+                self.insert_at = None;
+                self.input = Some((InputKind::Compose, COMPOSE_START.to_string()));
+            }
+            KeyCode::Char('N') => self.begin_insert(),
             KeyCode::BackTab => self.focus = self.prev_focus(),
             KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                 self.focus = self.prev_focus()
@@ -501,6 +715,7 @@ impl App {
             KeyCode::Char('{') => self.go(add_months(self.date, -1)),
             KeyCode::Char('t') => self.go(Local::now().date_naive()),
             KeyCode::Char('g') => self.refresh(),
+            KeyCode::Char('h') => self.help = true,
             code => match self.focus {
                 Focus::Calendar => self.key_calendar(code),
                 Focus::Views => self.key_views(code),
@@ -509,6 +724,50 @@ impl App {
             },
         }
         Flow::Continue
+    }
+
+    /// Keys while the search line or the compose box is open.
+    fn handle_input(&mut self, key: KeyEvent) {
+        let Some((kind, mut buf)) = self.input.take() else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let keep = match key.code {
+            KeyCode::Esc => {
+                self.insert_at = None;
+                false
+            }
+            KeyCode::Enter => match kind {
+                InputKind::Search => {
+                    self.run_search(buf.trim());
+                    false
+                }
+                InputKind::Filter => {
+                    self.run_expr(buf.trim());
+                    false
+                }
+                InputKind::Compose => {
+                    buf.push('\n');
+                    true
+                }
+            },
+            KeyCode::Char('s') if ctrl && kind == InputKind::Compose => {
+                self.post(buf.clone());
+                false
+            }
+            KeyCode::Backspace => {
+                buf.pop();
+                true
+            }
+            KeyCode::Char(c) if !ctrl => {
+                buf.push(c);
+                true
+            }
+            _ => true,
+        };
+        if keep {
+            self.input = Some((kind, buf));
+        }
     }
 
     fn key_calendar(&mut self, code: KeyCode) {
@@ -541,9 +800,11 @@ impl App {
             }
             KeyCode::Enter | KeyCode::Char(' ') => self.activate_view(self.view_cursor),
             KeyCode::Char('x') => {
-                // Leave the view and go back to the day list.
+                // Leave the view or the search and go back to the day list.
                 self.active_view = None;
                 self.view_memos.clear();
+                self.search = None;
+                self.search_memos.clear();
                 self.reload_day();
             }
             _ => {}
@@ -618,15 +879,24 @@ impl App {
             Paragraph::new(header).style(Style::default().add_modifier(Modifier::BOLD)),
             rows[0],
         );
+
+        // Footer: the search line while searching, otherwise the key hints.
+        let footer = match &self.input {
+            Some((InputKind::Search, buf)) => {
+                format!("検索: {buf}_    Enter 実行（空で解除）  Esc 取消")
+            }
+            Some((InputKind::Filter, buf)) => {
+                format!("フィルター式: {buf}_    Enter 実行（空で解除）  Esc 取消")
+            }
+            Some((InputKind::Compose, _)) => "新規メモ: Enter 改行  Ctrl+S 投稿  Esc 取消".to_string(),
+            None => "h ヘルプ  Tab/Shift+Tab 欄切替  ]/[ 日  t 今日  g 再取得  / 検索  : フィルター  n 新規  N 直前に挿入  q 終了".to_string(),
+        };
         f.render_widget(
-            Paragraph::new(
-                "Tab/Shift+Tab 欄切替  ]/[ 日  }/{ 月  t 今日  g 再取得  q 終了  |  メモ: ↑↓ 移動 PgUp/PgDn 日の移動  |  ビュー: Enter 表示 x 戻る  |  タグ: Space 選択 x 解除",
-            )
-            .style(Style::default().add_modifier(Modifier::DIM)),
+            Paragraph::new(footer).style(Style::default().add_modifier(Modifier::DIM)),
             rows[2],
         );
 
-        // Column 1: calendar, views, tags. Column 2: memo list. Column 3: detail.
+        // Column 1: calendar, views, tags. Column 2: memo list. Column 3: detail or compose box.
         let cols = Layout::horizontal([
             Constraint::Percentage(28),
             Constraint::Percentage(27),
@@ -652,7 +922,41 @@ impl App {
         }
         self.draw_tags(f, left[2]);
         self.draw_list(f, cols[1]);
-        self.draw_detail(f, cols[2]);
+
+        let compose = match &self.input {
+            Some((InputKind::Compose, buf)) => Some(buf.clone()),
+            _ => None,
+        };
+        match compose {
+            Some(buf) => {
+                let title = if self.insert_at.is_some() {
+                    "新規メモ（選択中のメモの直前に挿入）"
+                } else {
+                    "新規メモ"
+                };
+                let p = Paragraph::new(buf)
+                    .wrap(Wrap { trim: false })
+                    .block(frame_block(title, true));
+                f.render_widget(p, cols[2]);
+            }
+            None => self.draw_detail(f, cols[2]),
+        }
+
+        if self.help {
+            self.draw_help(f);
+        }
+    }
+
+    /// The key reference, centered over the screen.
+    fn draw_help(&self, f: &mut Frame) {
+        let area = centered(f.area(), 84, 90);
+        f.render_widget(Clear, area);
+        f.render_widget(
+            Paragraph::new(HELP)
+                .wrap(Wrap { trim: false })
+                .block(frame_block("キー割り当て（どのキーでも閉じます）", true)),
+            area,
+        );
     }
 
     fn draw_calendar(&self, f: &mut Frame, area: Rect) {
@@ -797,6 +1101,24 @@ impl App {
             }
         }
     }
+}
+
+/// A rectangle of `w_pct` × `h_pct` percent of `area`, centered.
+fn centered(area: Rect, w_pct: u16, h_pct: u16) -> Rect {
+    let v_margin = (100 - h_pct) / 2;
+    let h_margin = (100 - w_pct) / 2;
+    let v = Layout::vertical([
+        Constraint::Percentage(v_margin),
+        Constraint::Percentage(h_pct),
+        Constraint::Percentage(v_margin),
+    ])
+    .split(area);
+    Layout::horizontal([
+        Constraint::Percentage(h_margin),
+        Constraint::Percentage(w_pct),
+        Constraint::Percentage(h_margin),
+    ])
+    .split(v[1])[1]
 }
 
 fn ts(m: &Memo) -> Option<i64> {
