@@ -42,6 +42,14 @@ impl Memo {
             .map(|t| t.with_timezone(&Local))
     }
 
+    /// Creation time as Unix seconds (used to stop paging early).
+    pub fn created_secs(&self) -> Option<i64> {
+        self.create_time
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|t| t.timestamp())
+    }
+
     pub fn local_date(&self) -> Option<NaiveDate> {
         self.timestamp().map(|t| t.date_naive())
     }

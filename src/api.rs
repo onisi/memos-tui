@@ -73,11 +73,43 @@ impl Client {
         Ok(out)
     }
 
+    /// Unfiltered listing, newest first, stopping once a page reaches `ws` (Unix seconds).
+    /// Works on every release, but it reads everything newer than the requested day.
+    fn fetch_recent_until(&self, ws: i64) -> Result<Vec<Memo>> {
+        let mut out = Vec::new();
+        let mut token: Option<String> = None;
+        loop {
+            let mut url = reqwest::Url::parse(&format!("{}/api/memos", self.host))?;
+            {
+                let mut q = url.query_pairs_mut();
+                q.append_pair("pageSize", "100");
+                if let Some(t) = &token {
+                    q.append_pair("pageToken", t);
+                }
+            }
+            let page: ListResponse = self.get(url.as_str())?.json()?;
+            // The list is newest first, so once one memo is older than the window,
+            // the rest of the list is older too.
+            let reached_start = page
+                .memos
+                .iter()
+                .any(|m| m.created_secs().is_some_and(|t| t < ws));
+            out.extend(page.memos);
+            if reached_start {
+                break;
+            }
+            match page.next_page_token {
+                Some(t) if !t.is_empty() => token = Some(t),
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
     /// Memos whose local date is `date`.
     ///
-    /// The server is asked only for the window from the day before to two days after,
-    /// because the created time and the display time may fall on different days.
-    /// The field names differ between Memos releases, so several filter forms are tried.
+    /// Tries the server-side time filters first, then falls back to the unfiltered listing.
+    /// The working method is remembered for the next call.
     pub fn fetch_day(&mut self, date: NaiveDate) -> Result<Vec<Memo>> {
         let start = local_midnight(date - Days::new(1))?;
         let end = local_midnight(date + Days::new(2))?;
@@ -90,13 +122,21 @@ impl Client {
             format!("create_time >= timestamp(\"{ws_iso}\") && create_time < timestamp(\"{we_iso}\")"),
             format!("create_time > \"{ws_iso}\" && create_time < \"{we_iso}\""),
         ];
-
-        let order = std::iter::once(self.filter_index)
-            .chain((0..candidates.len()).filter(|&i| i != self.filter_index));
+        // Index `candidates.len()` is the unfiltered fallback.
+        let fallback = candidates.len();
+        let current = self.filter_index;
+        let order: Vec<usize> = std::iter::once(current)
+            .chain((0..=fallback).filter(|&i| i != current))
+            .collect();
 
         let mut last_err = None;
         for i in order {
-            match self.fetch_filter(&candidates[i]) {
+            let res = if i < fallback {
+                self.fetch_filter(&candidates[i])
+            } else {
+                self.fetch_recent_until(ws)
+            };
+            match res {
                 Ok(items) => {
                     self.filter_index = i;
                     return Ok(items
@@ -107,7 +147,7 @@ impl Client {
                 Err(e) => last_err = Some(e),
             }
         }
-        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("日付フィルタの候補がありません")))
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("取得方法がありません")))
     }
 
     pub fn fetch_bytes(&self, url: &str) -> Result<Vec<u8>> {
