@@ -1,12 +1,12 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{Datelike, Days, Local, NaiveDate};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::Line,
-    widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, List, ListItem, ListState, Paragraph, Wrap},
     DefaultTerminal, Frame,
 };
 use ratatui_image::{picker::Picker, protocol::StatefulProtocol, StatefulImage};
@@ -14,11 +14,12 @@ use ratatui_image::{picker::Picker, protocol::StatefulProtocol, StatefulImage};
 use crate::api::Client;
 use crate::model::Memo;
 
+/// Which pane receives the cursor keys.
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
-    Normal,
-    /// Calendar popup; the value is the highlighted day.
-    Calendar(NaiveDate),
+enum Focus {
+    Calendar,
+    Tags,
+    Memos,
 }
 
 #[derive(PartialEq)]
@@ -30,29 +31,42 @@ enum Flow {
 pub struct App {
     client: Client,
     picker: Picker,
+    /// The day whose memos are loaded.
     date: NaiveDate,
+    /// Cursor in the calendar; `Enter` loads this day.
+    cal: NaiveDate,
+    focus: Focus,
+    /// Memos of the loaded day, oldest first.
     memos: Vec<Memo>,
+    /// Tags on the loaded day with their counts.
+    tags: Vec<(String, usize)>,
+    tag_cursor: usize,
+    /// Checked tags. A memo is shown when it has at least one of them; empty means all.
+    chosen: BTreeSet<String>,
+    /// Index into `visible()`.
     selected: usize,
-    /// Day -> memos, so moving between days does not repeat requests.
     cache: HashMap<NaiveDate, Vec<Memo>>,
-    /// Image URL -> protocol state for the terminal.
     images: HashMap<String, StatefulProtocol>,
     status: String,
-    mode: Mode,
 }
 
 impl App {
     pub fn new(client: Client, picker: Picker) -> Self {
+        let today = Local::now().date_naive();
         Self {
             client,
             picker,
-            date: Local::now().date_naive(),
+            date: today,
+            cal: today,
+            focus: Focus::Memos,
             memos: Vec::new(),
+            tags: Vec::new(),
+            tag_cursor: 0,
+            chosen: BTreeSet::new(),
             selected: 0,
             cache: HashMap::new(),
             images: HashMap::new(),
             status: String::new(),
-            mode: Mode::Normal,
         }
     }
 
@@ -70,97 +84,75 @@ impl App {
         Ok(())
     }
 
-    fn handle_key(&mut self, code: KeyCode) -> Flow {
-        match self.mode {
-            Mode::Calendar(cursor) => {
-                self.handle_calendar(code, cursor);
-                Flow::Continue
-            }
-            Mode::Normal => self.handle_normal(code),
-        }
+    // ------------------------------------------------------------------
+    // State
+
+    /// Memos that pass the tag filter, in display order.
+    fn visible(&self) -> Vec<&Memo> {
+        self.memos
+            .iter()
+            .filter(|m| {
+                self.chosen.is_empty() || m.tags().iter().any(|t| self.chosen.contains(t))
+            })
+            .collect()
     }
 
-    fn handle_normal(&mut self, code: KeyCode) -> Flow {
-        match code {
-            KeyCode::Char('q') | KeyCode::Esc => return Flow::Quit,
-            KeyCode::Char(']') => self.go(self.date + Days::new(1)),
-            KeyCode::Char('[') => self.go(self.date - Days::new(1)),
-            KeyCode::Char('}') => self.go(add_months(self.date, 1)),
-            KeyCode::Char('{') => self.go(add_months(self.date, -1)),
-            KeyCode::Char('t') => self.go(Local::now().date_naive()),
-            KeyCode::Char('c') => self.mode = Mode::Calendar(self.date),
-            KeyCode::Char('g') => {
-                self.cache.remove(&self.date);
-                self.load_current();
-            }
-            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => {
-                if self.selected + 1 < self.memos.len() {
-                    self.selected += 1;
-                }
-            }
-            _ => {}
-        }
-        Flow::Continue
+    fn selected_memo(&self) -> Option<&Memo> {
+        self.visible().get(self.selected).copied()
     }
 
-    fn handle_calendar(&mut self, code: KeyCode, cursor: NaiveDate) {
-        let next = match code {
-            KeyCode::Left => cursor.pred_opt(),
-            KeyCode::Right => cursor.succ_opt(),
-            KeyCode::Up => cursor.checked_sub_days(Days::new(7)),
-            KeyCode::Down => cursor.checked_add_days(Days::new(7)),
-            KeyCode::PageUp => Some(add_months(cursor, -1)),
-            KeyCode::PageDown => Some(add_months(cursor, 1)),
-            KeyCode::Enter => {
-                self.mode = Mode::Normal;
-                self.go(cursor);
-                return;
+    fn selected_image_url(&self) -> Option<String> {
+        let memo = self.selected_memo()?;
+        let att = memo.attachments_all().into_iter().find(|a| a.is_image())?;
+        self.client.attachment_url(att).ok()
+    }
+
+    fn clamp_selection(&mut self) {
+        let n = self.visible().len();
+        self.selected = self.selected.min(n.saturating_sub(1));
+    }
+
+    fn recount_tags(&mut self) {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for m in &self.memos {
+            for t in m.tags() {
+                *counts.entry(t).or_insert(0) += 1;
             }
-            KeyCode::Esc | KeyCode::Char('c') => {
-                self.mode = Mode::Normal;
-                return;
-            }
-            _ => None,
-        };
-        if let Some(d) = next {
-            self.mode = Mode::Calendar(d);
         }
+        self.tags = counts.into_iter().collect();
+        self.tag_cursor = self.tag_cursor.min(self.tags.len().saturating_sub(1));
     }
 
     fn go(&mut self, date: NaiveDate) {
         self.date = date;
+        self.cal = date;
         self.selected = 0;
         self.load_current();
     }
 
     fn load_current(&mut self) {
-        if let Some(day) = self.cache.get(&self.date) {
-            self.memos = day.clone();
-            self.status = format!("{} 件", self.memos.len());
+        if let Some(day) = self.cache.get(&self.date).cloned() {
+            self.memos = day;
         } else {
             self.status = "取得中...".into();
             match self.client.fetch_day(self.date) {
                 Ok(mut items) => {
                     items.sort_by_key(|m| m.timestamp().map(|t| t.timestamp()));
-                    self.status = format!("{} 件", items.len());
                     self.cache.insert(self.date, items.clone());
                     self.memos = items;
                 }
                 Err(e) => {
                     self.memos.clear();
                     self.status = format!("エラー: {e:#}");
+                    self.recount_tags();
+                    self.clamp_selection();
+                    return;
                 }
             }
         }
-        self.selected = self.selected.min(self.memos.len().saturating_sub(1));
-    }
-
-    /// URL of the first image attached to the selected memo, if any.
-    fn selected_image_url(&self) -> Option<String> {
-        let memo = self.memos.get(self.selected)?;
-        let att = memo.attachments_all().into_iter().find(|a| a.is_image())?;
-        self.client.attachment_url(att).ok()
+        self.status = format!("{} 件", self.memos.len());
+        self.recount_tags();
+        self.clamp_selection();
     }
 
     /// Fetch and decode the selected memo's image once, before drawing.
@@ -184,6 +176,98 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Keys
+
+    fn handle_key(&mut self, code: KeyCode) -> Flow {
+        match code {
+            KeyCode::Char('q') | KeyCode::Esc => return Flow::Quit,
+            KeyCode::Tab => {
+                self.focus = match self.focus {
+                    Focus::Calendar => Focus::Tags,
+                    Focus::Tags => Focus::Memos,
+                    Focus::Memos => Focus::Calendar,
+                };
+            }
+            KeyCode::Char(']') => self.go(self.date + Days::new(1)),
+            KeyCode::Char('[') => self.go(self.date - Days::new(1)),
+            KeyCode::Char('}') => self.go(add_months(self.date, 1)),
+            KeyCode::Char('{') => self.go(add_months(self.date, -1)),
+            KeyCode::Char('t') => self.go(Local::now().date_naive()),
+            KeyCode::Char('g') => {
+                self.cache.remove(&self.date);
+                self.load_current();
+            }
+            _ => match self.focus {
+                Focus::Calendar => self.key_calendar(code),
+                Focus::Tags => self.key_tags(code),
+                Focus::Memos => self.key_memos(code),
+            },
+        }
+        Flow::Continue
+    }
+
+    fn key_calendar(&mut self, code: KeyCode) {
+        let next = match code {
+            KeyCode::Left => self.cal.pred_opt(),
+            KeyCode::Right => self.cal.succ_opt(),
+            KeyCode::Up => self.cal.checked_sub_days(Days::new(7)),
+            KeyCode::Down => self.cal.checked_add_days(Days::new(7)),
+            KeyCode::PageUp => Some(add_months(self.cal, -1)),
+            KeyCode::PageDown => Some(add_months(self.cal, 1)),
+            KeyCode::Enter => {
+                let day = self.cal;
+                self.go(day);
+                return;
+            }
+            _ => None,
+        };
+        if let Some(d) = next {
+            self.cal = d;
+        }
+    }
+
+    fn key_tags(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.tag_cursor = self.tag_cursor.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.tag_cursor + 1 < self.tags.len() {
+                    self.tag_cursor += 1;
+                }
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                if let Some((name, _)) = self.tags.get(self.tag_cursor) {
+                    let name = name.clone();
+                    if !self.chosen.remove(&name) {
+                        self.chosen.insert(name);
+                    }
+                    self.selected = 0;
+                }
+            }
+            KeyCode::Char('x') => {
+                self.chosen.clear();
+                self.selected = 0;
+            }
+            _ => {}
+        }
+    }
+
+    fn key_memos(&mut self, code: KeyCode) {
+        let n = self.visible().len();
+        match code {
+            KeyCode::Up | KeyCode::Char('k') => self.selected = self.selected.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.selected + 1 < n {
+                    self.selected += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Drawing
+
     fn draw(&mut self, f: &mut Frame) {
         let rows = Layout::vertical([
             Constraint::Length(1),
@@ -198,17 +282,82 @@ impl App {
             rows[0],
         );
         f.render_widget(
-            Paragraph::new("]/[ 日   }/{ 月   t 今日   c 日付選択   ↑↓ 選択   g 再取得   q 終了")
-                .style(Style::default().add_modifier(Modifier::DIM)),
+            Paragraph::new(
+                "Tab 欄切替  ]/[ 日  }/{ 月  t 今日  g 再取得  q 終了  |  タグ: Space 選択 x 解除",
+            )
+            .style(Style::default().add_modifier(Modifier::DIM)),
             rows[2],
         );
 
-        let cols = Layout::horizontal([Constraint::Percentage(35), Constraint::Percentage(65)])
-            .split(rows[1]);
+        // Column 1: calendar above, tags below. Column 2: memo list. Column 3: detail.
+        let cols = Layout::horizontal([
+            Constraint::Percentage(28),
+            Constraint::Percentage(27),
+            Constraint::Percentage(45),
+        ])
+        .split(rows[1]);
+        let left = Layout::vertical([Constraint::Length(10), Constraint::Min(0)]).split(cols[0]);
 
-        // Left: list of the day's memos.
+        self.draw_calendar(f, left[0]);
+        self.draw_tags(f, left[1]);
+        self.draw_list(f, cols[1]);
+        self.draw_detail(f, cols[2]);
+    }
+
+    fn draw_calendar(&self, f: &mut Frame, area: Rect) {
+        let cursor = self.cal;
+        let first = NaiveDate::from_ymd_opt(cursor.year(), cursor.month(), 1).unwrap_or(cursor);
+        let offset = first.weekday().num_days_from_sunday() as usize;
+        let days = last_day_of_month(cursor.year(), cursor.month());
+
+        let mut cells: Vec<String> = (0..offset).map(|_| "    ".to_string()).collect();
+        for d in 1..=days {
+            cells.push(if d == cursor.day() {
+                format!("[{d:>2}]")
+            } else {
+                format!(" {d:>2} ")
+            });
+        }
+        let weekdays: String = ["日", "月", "火", "水", "木", "金", "土"]
+            .iter()
+            .map(|s| format!(" {s} "))
+            .collect();
+
+        let mut lines = vec![
+            Line::from(format!("{} 年 {} 月", cursor.year(), cursor.month())),
+            Line::from(weekdays),
+        ];
+        for week in cells.chunks(7) {
+            lines.push(Line::from(week.concat()));
+        }
+        f.render_widget(
+            Paragraph::new(lines).block(frame_block("カレンダー", self.focus == Focus::Calendar)),
+            area,
+        );
+    }
+
+    fn draw_tags(&self, f: &mut Frame, area: Rect) {
         let items: Vec<ListItem> = self
-            .memos
+            .tags
+            .iter()
+            .map(|(name, count)| {
+                let mark = if self.chosen.contains(name) { "[✓]" } else { "[ ]" };
+                ListItem::new(format!("{mark} #{name} ({count})"))
+            })
+            .collect();
+        let list = List::new(items)
+            .block(frame_block("タグ", self.focus == Focus::Tags))
+            .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+        let mut state = ListState::default();
+        if !self.tags.is_empty() {
+            state.select(Some(self.tag_cursor));
+        }
+        f.render_stateful_widget(list, area, &mut state);
+    }
+
+    fn draw_list(&self, f: &mut Frame, area: Rect) {
+        let items: Vec<ListItem> = self
+            .visible()
             .iter()
             .map(|m| {
                 let time = m
@@ -219,51 +368,58 @@ impl App {
                 ListItem::new(format!("{time} {first}"))
             })
             .collect();
+        let count = items.len();
+        let title = format!("メモ ({count})");
         let list = List::new(items)
-            .block(Block::bordered().title("メモ"))
+            .block(frame_block(&title, self.focus == Focus::Memos))
             .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
         let mut state = ListState::default();
-        if !self.memos.is_empty() {
+        if count > 0 {
             state.select(Some(self.selected));
         }
-        f.render_stateful_widget(list, cols[0], &mut state);
+        f.render_stateful_widget(list, area, &mut state);
+    }
 
-        // Right: text of the selected memo, and its image below it when there is one.
-        let detail = match self.memos.get(self.selected) {
+    fn draw_detail(&mut self, f: &mut Frame, area: Rect) {
+        // Build owned values first so the borrow of `self.memos` ends before the image is drawn.
+        let (text, url) = match self.selected_memo() {
             Some(m) => {
                 let time = m
                     .timestamp()
                     .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_default();
-                format!("{time}\n\n{}", m.content)
+                (format!("{time}\n\n{}", m.content), self.selected_image_url())
             }
-            None => "（この日のメモはありません）".to_string(),
+            None => ("（条件に合うメモはありません）".to_string(), None),
         };
-        let image_url = self.selected_image_url();
-        let has_image = image_url
-            .as_ref()
-            .is_some_and(|u| self.images.contains_key(u));
-        let right = if has_image {
-            Layout::vertical([Constraint::Min(3), Constraint::Percentage(60)]).split(cols[1])
+
+        let has_image = url.as_ref().is_some_and(|u| self.images.contains_key(u));
+        let parts = if has_image {
+            Layout::vertical([Constraint::Min(3), Constraint::Percentage(60)]).split(area)
         } else {
-            Layout::vertical([Constraint::Min(0)]).split(cols[1])
+            Layout::vertical([Constraint::Min(0)]).split(area)
         };
         f.render_widget(
-            Paragraph::new(detail)
+            Paragraph::new(text)
                 .wrap(Wrap { trim: false })
-                .block(Block::bordered().title("本文")),
-            right[0],
+                .block(frame_block("本文", false)),
+            parts[0],
         );
-        if let (true, Some(url)) = (has_image, image_url) {
-            if let Some(proto) = self.images.get_mut(&url) {
-                f.render_stateful_widget(StatefulImage::default(), right[1], proto);
+        if let (true, Some(u)) = (has_image, url) {
+            if let Some(proto) = self.images.get_mut(&u) {
+                f.render_stateful_widget(StatefulImage::default(), parts[1], proto);
             }
         }
-
-        if let Mode::Calendar(cursor) = self.mode {
-            draw_calendar(f, rows[1], cursor);
-        }
     }
+}
+
+fn frame_block(title: &str, focused: bool) -> Block<'_> {
+    let style = if focused {
+        Style::default().fg(Color::Yellow)
+    } else {
+        Style::default()
+    };
+    Block::bordered().title(title).border_style(style)
 }
 
 /// Shift a date by whole months, keeping the day of month where possible.
@@ -281,48 +437,4 @@ fn last_day_of_month(year: i32, month: u32) -> u32 {
         .and_then(|first| first.pred_opt())
         .map(|d| d.day())
         .unwrap_or(28)
-}
-
-fn centered(area: Rect, w: u16, h: u16) -> Rect {
-    let x = area.x + area.width.saturating_sub(w) / 2;
-    let y = area.y + area.height.saturating_sub(h) / 2;
-    Rect::new(x, y, w.min(area.width), h.min(area.height))
-}
-
-fn draw_calendar(f: &mut Frame, area: Rect, cursor: NaiveDate) {
-    let popup = centered(area, 30, 11);
-    f.render_widget(Clear, popup);
-
-    let first = NaiveDate::from_ymd_opt(cursor.year(), cursor.month(), 1).unwrap_or(cursor);
-    let offset = first.weekday().num_days_from_sunday() as usize;
-    let days = last_day_of_month(cursor.year(), cursor.month());
-
-    let mut cells: Vec<String> = (0..offset).map(|_| "    ".to_string()).collect();
-    for d in 1..=days {
-        cells.push(if d == cursor.day() {
-            format!("[{d:>2}]")
-        } else {
-            format!(" {d:>2} ")
-        });
-    }
-
-    let weekdays: String = ["日", "月", "火", "水", "木", "金", "土"]
-        .iter()
-        .map(|s| format!(" {s} "))
-        .collect();
-
-    let mut lines = vec![
-        Line::from(format!("{} 年 {} 月", cursor.year(), cursor.month())),
-        Line::from(weekdays),
-    ];
-    for week in cells.chunks(7) {
-        lines.push(Line::from(week.concat()));
-    }
-    lines.push(Line::from("←→ 日  ↑↓ 週  PgUp/Dn 月"));
-    lines.push(Line::from("Enter 決定  Esc 取消"));
-
-    f.render_widget(
-        Paragraph::new(lines).block(Block::bordered().title("日付")),
-        popup,
-    );
 }

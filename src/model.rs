@@ -50,6 +50,22 @@ impl Memo {
             .map(|t| t.timestamp())
     }
 
+    /// Tags written in the body as `#name` (no duplicates, in order of appearance).
+    pub fn tags(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for tok in self.content.split_whitespace() {
+            if let Some(rest) = tok.strip_prefix('#') {
+                let name = rest.trim_end_matches(|c: char| {
+                    !c.is_alphanumeric() && c != '/' && c != '_' && c != '-'
+                });
+                if !name.is_empty() && !out.iter().any(|t| t == name) {
+                    out.push(name.to_string());
+                }
+            }
+        }
+        out
+    }
+
     pub fn local_date(&self) -> Option<NaiveDate> {
         self.timestamp().map(|t| t.date_naive())
     }
