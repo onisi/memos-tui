@@ -1,13 +1,21 @@
 # memos-tui
 
-セルフホストの [Memos](https://github.com/usememos/memos) を、端末（TUI）で日付ごとに閲覧するツールです。
-日付の移動、カレンダーでの日付選択、画像の表示に対応します。
+セルフホストの [Memos](https://github.com/usememos/memos) を、端末（TUI）で閲覧・投稿するツールです。
+3 つの欄（カレンダーとビュー、メモ一覧、本文）で、日付、ビュー、タグ、検索を組み合わせて絞り込めます。
+
+付属のコマンド `memo-post` で、標準入力から新規メモを投稿できます。
 
 ## インストール
 
+Rust（`rustup`）が必要です。Windows では Visual Studio Build Tools（C++ によるデスクトップ開発）も入れてください。
+
 ```bash
-cargo install --git https://github.com/onisi/memos-tui
+cargo install --locked --git https://github.com/onisi/memos-tui
 ```
+
+`memos`（TUI）と `memo-post` が `~/.cargo/bin` に入ります。`--locked` を付けると、リポジトリの `Cargo.lock` に従って依存を固定できます。
+
+開発時は、リポジトリを取得して `cargo build` / `cargo run` を使います。
 
 ## 設定
 
@@ -15,40 +23,77 @@ cargo install --git https://github.com/onisi/memos-tui
 
 | 変数 | 必須 | 内容 |
 |---|---|---|
-| `MEMOS_TOKEN` | はい | 個人アクセストークン（`memos_pat_...`） |
+| `MEMOS_TOKEN` | はい | 個人アクセストークン（PAT） |
 | `MEMOS_HOST` | いいえ | 既定は `https://memos.nkonlab.net` |
+| `MEMOS_IMAGE` | いいえ | `half` にすると、画像を半ブロック文字で描く（崩れるときの回避策） |
 
-トークンは、シェルの設定にベタ書きせず、暗号化したファイルから読むことを勧めます。
+トークンは、シェルの設定ファイルに直接書かないでください。OS の安全な保存先から読み込むのが安全です。
 
-```bash
-export MEMOS_TOKEN="$(gpg --quiet --decrypt ~/.config/memos/token.gpg)"
-memos
-```
+- **macOS**: Keychain に保存し、`export MEMOS_TOKEN="$(security find-generic-password -a "$USER" -s memos-tui -w)"` で読む。
+- **Linux（デスクトップ）**: `secret-tool` で保存し、`secret-tool lookup` で読む。
+- **Linux（サーバー）**: `~/.config/memos-tui/token` に保存し、権限を `600` にする。
+- **Windows**: `ConvertFrom-SecureString` で暗号化したファイルに保存し、起動時に復号して `MEMOS_TOKEN` に渡す。
 
 ## 操作
 
 | キー | 動作 |
 |---|---|
+| `Tab` / `Shift+Tab` | 欄の切り替え（カレンダー、ビュー、タグ、メモ） |
 | `]` / `[` | 翌日 / 前日 |
 | `}` / `{` | 翌月 / 前月 |
 | `t` | 今日 |
-| `c` | 日付選択（カレンダー） |
 | `↑` `↓`（`k` `j`） | メモの選択 |
-| `g` | この日を再取得 |
-| `q` | 終了 |
+| `PgUp` / `PgDn` | 前後の日へ移動 |
+| `/` | 本文の語で検索（空の Enter で解除） |
+| `:` | フィルター式で絞り込み（例: `has_image`） |
+| `g` | いまの検索・ビューを含めて再取得 |
+| `n` | 新規メモ（今日の日付） |
+| `N` | 選択中のメモの直前に挿入 |
+| `D` | 選択中のメモを削除（確認して `y` で確定） |
+| `i` | 画像の表示・非表示を切り替え |
+| `h` | キー割り当てのヘルプ（どのキーでも閉じる） |
+| `q` / `Esc` | 終了 |
 
-カレンダーでは、`←` `→` で日、`↑` `↓` で週、`PgUp` `PgDn` で月を移動し、`Enter` で決定します。
+欄ごとの操作は次のとおりです。
+
+- **カレンダー**: 矢印キーで日と週を移動し、`PgUp` / `PgDn` で月を移動します。`Enter` でその日を表示します。
+- **ビュー**: `Enter` で表示し、`x` で解除します。
+- **タグ**: `Space` か `Enter` でチェックを付け外しします。`x` で全部外します。
+- **新規メモ**: `Enter` で改行し、`Ctrl+S` で投稿し、`Esc` で取り消します。
+
+### マウス
+
+端末がマウスに対応していれば、次の操作ができます。
+
+- クリックで、カレンダーの日、ビュー、タグ、メモを選びます。
+- ホイールで、欄をスクロールします。本文もスクロールできます。
+- 本文のリンク欄をクリックすると、ブラウザで開きます。
+
+マウスを使うと、端末の文字選択ができなくなります。文字を選ぶときは、`Shift` を押しながらドラッグしてください。tmux の中で使う場合は、`set -g mouse on` が必要です。
+
+## memo-post
+
+```bash
+echo "買い物メモ" | memo-post
+echo "旅程" | memo-post -t 旅行 -t 日次記録 -d 2026-12-20
+```
+
+| オプション | 内容 |
+|---|---|
+| `-t`, `--tag NAME` | タグを指定します。複数指定できます。`#` は省略できます。省略時は `TUI` |
+| `-d`, `--date YYYY-MM-DD` | 投稿日を指定します。その日の 00:00（ローカル時刻）に作成されます。省略時は現在時刻 |
+| `-h`, `--help` | 使い方を表示します |
 
 ## 動作の仕組み
 
-- 表示する日の前後を含む範囲だけを、サーバー側の `filter` で取得します。全件は取得しません。
-- 取得した日は、キャッシュに保持します。
+- メモは新しい順に、ページ単位で背景から取得します。
+- 中列には、選んだ日と、それ以前のメモを日ごとの見出し付きで表示します。
+- ビューは、サーバーに保存されたもの（`GET /api/users/{id}/views`）を読みます。読めない場合は、`~/.config/memos-tui/views.toml`（Windows では `%USERPROFILE%`）を使います。
 - 画像は、選択中のメモに添付された最初の画像を、端末の画像プロトコル（kitty、iTerm2、sixel など）で表示します。対応しない端末では、ハーフブロックで描画します。
 
 ## 注意
 
-- Memos の時刻フィルタの書き方は、版によって異なります。3 つの形を順に試し、動いた形を覚えます。
-- 添付ファイルの URL（`/file/<name>/<filename>`）は仮定です。違う場合は `src/api.rs` の `attachment_url` を直してください。
+- 添付ファイルの URL（`/file/<name>/<filename>`）は仮定しています。違う場合は `src/api.rs` の `attachment_url` を直してください。
 
 ## ライセンス
 
