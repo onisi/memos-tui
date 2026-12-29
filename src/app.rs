@@ -261,20 +261,32 @@ impl App {
                 dirty = false;
             }
             if event::poll(Duration::from_millis(100))? {
-                match event::read()? {
-                    Event::Key(key) if key.kind == KeyEventKind::Press => {
-                        if self.handle_key(key) == Flow::Quit {
-                            break;
-                        }
-                        dirty = true;
-                    }
-                    Event::Mouse(m) => {
-                        if self.handle_mouse(m) {
+                // Apply every event already waiting before the next redraw. A trackpad sends
+                // a burst of scroll events; one redraw per event made the list look frozen.
+                loop {
+                    let quit = match event::read()? {
+                        Event::Key(key) if key.kind == KeyEventKind::Press => {
                             dirty = true;
+                            self.handle_key(key) == Flow::Quit
                         }
+                        Event::Mouse(m) => {
+                            if self.handle_mouse(m) {
+                                dirty = true;
+                            }
+                            false
+                        }
+                        Event::Resize(..) => {
+                            dirty = true;
+                            false
+                        }
+                        _ => false,
+                    };
+                    if quit {
+                        return Ok(());
                     }
-                    Event::Resize(..) => dirty = true,
-                    _ => {}
+                    if !event::poll(Duration::ZERO)? {
+                        break;
+                    }
                 }
             }
         }
