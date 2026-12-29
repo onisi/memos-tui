@@ -4,7 +4,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{Datelike, Days, Local, NaiveDate};
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
+    MouseEventKind,
+};
 use image::DynamicImage;
 use ratatui::{
     layout::{Constraint, Layout, Rect},
@@ -64,7 +67,14 @@ const HELP: &str = "\
   N                 選択中のメモの直前に挿入
   Enter 改行   Ctrl+S 投稿   Esc 取消（編集中）
 
+マウス（端末が対応している場合）
+  クリック          項目を選ぶ・開く（日付は移動、ビューは表示、タグはチェック）
+  ホイール          欄をスクロール（本文はその場でスクロール）
+  リンク欄のクリック  ブラウザで開く
+  文字を選ぶには Shift を押しながらドラッグ
+
 その他
+  i                 画像の表示・非表示を切り替え
   h                 この一覧を表示（どのキーでも閉じます）
   q / Esc           終了";
 
@@ -108,6 +118,25 @@ enum Flow {
     Quit,
 }
 
+/// Screen areas from the last frame, used to route mouse events.
+#[derive(Default)]
+struct Hit {
+    cal: Rect,
+    views: Rect,
+    tags: Rect,
+    list: Rect,
+    detail: Rect,
+    /// The links box, and the URLs it lists (empty when the memo has none).
+    links: Rect,
+    link_urls: Vec<String>,
+    /// First visible row of each pane, as reported by the list widget.
+    views_offset: usize,
+    tags_offset: usize,
+    list_offset: usize,
+    /// For each row of the memo list: its position in `order`, or `None` for a day header.
+    list_rows: Vec<Option<usize>>,
+}
+
 pub struct App {
     client: Client,
     picker: Picker,
@@ -137,6 +166,12 @@ pub struct App {
     insert_at: Option<(NaiveDate, String)>,
     /// Memo name waiting for confirmation after `D`. Any key but `y` cancels.
     pending_delete: Option<String>,
+    /// Whether the memo's image is shown and fetched. Toggled with `i`.
+    show_images: bool,
+    /// Screen areas of the last frame.
+    hit: Hit,
+    /// Lines the memo body is scrolled down by.
+    detail_scroll: u16,
     /// Indices into `source()`, in display order (days newest first, then time). Rebuilt on change.
     order: Vec<usize>,
     /// Selected memo as an index into `source()`. Stays valid when pages are appended.
@@ -183,6 +218,9 @@ impl App {
             help: false,
             insert_at: None,
             pending_delete: None,
+            show_images: true,
+            hit: Hit::default(),
+            detail_scroll: 0,
             order: Vec::new(),
             sel: None,
             want: WANT_ITEMS,
@@ -223,13 +261,20 @@ impl App {
                 dirty = false;
             }
             if event::poll(Duration::from_millis(100))? {
-                if let Event::Key(key) = event::read()? {
-                    if key.kind == KeyEventKind::Press {
+                match event::read()? {
+                    Event::Key(key) if key.kind == KeyEventKind::Press => {
                         if self.handle_key(key) == Flow::Quit {
                             break;
                         }
                         dirty = true;
                     }
+                    Event::Mouse(m) => {
+                        if self.handle_mouse(m) {
+                            dirty = true;
+                        }
+                    }
+                    Event::Resize(..) => dirty = true,
+                    _ => {}
                 }
             }
         }
@@ -308,6 +353,8 @@ impl App {
     fn select_pos(&mut self, p: usize) {
         self.last_nav = Instant::now();
         self.sel = self.order.get(p).copied();
+        // A different memo starts at the top of its body.
+        self.detail_scroll = 0;
         let d = self.selected_memo().and_then(|m| m.local_date());
         if let Some(d) = d {
             self.cal = d;
@@ -443,8 +490,8 @@ impl App {
 
     /// Start downloading the selected memo's image, unless it is already here or on its way.
     fn request_image(&mut self) {
-        // Don't start downloads while the cursor is still moving.
-        if !self.image_settled() {
+        // Hidden images are not downloaded. Don't start downloads while the cursor is still moving.
+        if !self.show_images || !self.image_settled() {
             return;
         }
         let Some(url) = self.selected_image_url() else {
@@ -650,6 +697,129 @@ impl App {
         }
     }
 
+    /// Clicks select or open; the wheel scrolls. Returns true when the screen should be redrawn.
+    fn handle_mouse(&mut self, m: MouseEvent) -> bool {
+        let click = matches!(m.kind, MouseEventKind::Down(MouseButton::Left));
+        let up = matches!(m.kind, MouseEventKind::ScrollUp);
+        let down = matches!(m.kind, MouseEventKind::ScrollDown);
+        if !(click || up || down) {
+            return false;
+        }
+        // The key reference is closed by a click; a typed line ignores the mouse.
+        if self.help {
+            if click {
+                self.help = false;
+            }
+            return true;
+        }
+        if self.input.is_some() {
+            return false;
+        }
+        let (x, y) = (m.column, m.row);
+        let towards = |up: bool, a: KeyCode, b: KeyCode| if up { a } else { b };
+
+        if inside(self.hit.cal, x, y) {
+            self.focus = Focus::Calendar;
+            if click {
+                if let Some(day) = self.cal_day_at(x, y) {
+                    self.go(day);
+                }
+            } else {
+                self.key_calendar(towards(up, KeyCode::PageUp, KeyCode::PageDown));
+            }
+        } else if inside(self.hit.views, x, y) {
+            self.focus = Focus::Views;
+            if click {
+                let row = row_in(self.hit.views, y) + self.hit.views_offset;
+                if row < self.views.len() {
+                    self.view_cursor = row;
+                    self.activate_view(row);
+                }
+            } else {
+                self.key_views(towards(up, KeyCode::Up, KeyCode::Down));
+            }
+        } else if inside(self.hit.tags, x, y) {
+            self.focus = Focus::Tags;
+            if click {
+                let row = row_in(self.hit.tags, y) + self.hit.tags_offset;
+                if row < self.tag_list().len() {
+                    self.tag_cursor = row;
+                    // Same as Space on the tag pane: check or uncheck it.
+                    self.key_tags(KeyCode::Char(' '));
+                }
+            } else {
+                self.key_tags(towards(up, KeyCode::Up, KeyCode::Down));
+            }
+        } else if inside(self.hit.list, x, y) {
+            self.focus = Focus::Memos;
+            if click {
+                let row = row_in(self.hit.list, y) + self.hit.list_offset;
+                if let Some(Some(p)) = self.hit.list_rows.get(row).copied() {
+                    self.select_pos(p);
+                    self.update_status();
+                }
+            } else {
+                self.key_memos(towards(up, KeyCode::Up, KeyCode::Down));
+            }
+        } else if inside(self.hit.detail, x, y) {
+            if inside(self.hit.links, x, y) {
+                if click {
+                    let row = row_in(self.hit.links, y);
+                    if let Some(url) = self.hit.link_urls.get(row).cloned() {
+                        self.open_link(&url);
+                    }
+                }
+            } else if up {
+                self.detail_scroll = self.detail_scroll.saturating_sub(3);
+            } else if down {
+                self.detail_scroll = self.detail_scroll.saturating_add(3);
+            }
+        }
+        true
+    }
+
+    /// The day under a click in the calendar, if the click is on a day.
+    fn cal_day_at(&self, x: u16, y: u16) -> Option<NaiveDate> {
+        let r = self.hit.cal;
+        // Inside the border: the month row, the weekday row, then one row per week.
+        // Each day cell is 4 columns wide.
+        let (inner_x, inner_y) = (r.x + 1, r.y + 1);
+        if x < inner_x || y < inner_y + 2 {
+            return None;
+        }
+        let col = ((x - inner_x) / 4) as usize;
+        if col >= 7 {
+            return None;
+        }
+        let week = (y - inner_y - 2) as usize;
+        let cursor = self.cal;
+        let first = NaiveDate::from_ymd_opt(cursor.year(), cursor.month(), 1)?;
+        let offset = first.weekday().num_days_from_sunday() as usize;
+        let idx = week * 7 + col;
+        if idx < offset {
+            return None;
+        }
+        NaiveDate::from_ymd_opt(cursor.year(), cursor.month(), (idx - offset + 1) as u32)
+    }
+
+    /// Open a link in the browser, without waiting for it.
+    fn open_link(&mut self, url: &str) {
+        // Each system has its own opener. Windows uses rundll32 rather than cmd, so `&` in a URL is safe.
+        let spawned = if cfg!(target_os = "macos") {
+            std::process::Command::new("open").arg(url).spawn()
+        } else if cfg!(windows) {
+            std::process::Command::new("rundll32")
+                .args(["url.dll,FileProtocolHandler", url])
+                .spawn()
+        } else {
+            std::process::Command::new("xdg-open").arg(url).spawn()
+        };
+        match spawned {
+            Ok(_) => self.status = "リンクをブラウザで開きました".into(),
+            Err(e) => self.status = format!("リンクを開けません: {e}"),
+        }
+    }
+
     /// `D`: ask before deleting the selected memo.
     fn ask_delete(&mut self) {
         let Some(m) = self.selected_memo() else {
@@ -767,6 +937,14 @@ impl App {
             KeyCode::Char('t') => self.go(Local::now().date_naive()),
             KeyCode::Char('g') => self.refresh(),
             KeyCode::Char('h') => self.help = true,
+            KeyCode::Char('i') => {
+                self.show_images = !self.show_images;
+                self.status = if self.show_images {
+                    "画像を表示します".into()
+                } else {
+                    "画像を隠しました".into()
+                };
+            }
             code => match self.focus {
                 Focus::Calendar => self.key_calendar(code),
                 Focus::Views => self.key_views(code),
@@ -944,7 +1122,7 @@ impl App {
                 format!("フィルター式: {buf}_    Enter 実行（空で解除）  Esc 取消")
             }
             Some((InputKind::Compose, _)) => "新規メモ: Enter 改行  Ctrl+S 投稿  Esc 取消".to_string(),
-            None => "h ヘルプ  Tab/Shift+Tab 欄切替  ]/[ 日  t 今日  g 再取得  / 検索  : フィルター  n 新規  N 直前に挿入  q 終了".to_string(),
+            None => "h ヘルプ  i 画像  Tab/Shift+Tab 欄切替  ]/[ 日  t 今日  g 再取得  / 検索  : フィルター  n 新規  N 直前に挿入  q 終了".to_string(),
         };
         f.render_widget(
             Paragraph::new(footer).style(Style::default().add_modifier(Modifier::DIM)),
@@ -970,6 +1148,15 @@ impl App {
             Constraint::Min(0),
         ])
         .split(cols[0]);
+
+        // Remember where each pane is, for mouse clicks.
+        self.hit.cal = left[0];
+        self.hit.views = if views_h > 0 { left[1] } else { Rect::default() };
+        self.hit.tags = left[2];
+        self.hit.list = cols[1];
+        self.hit.detail = cols[2];
+        self.hit.links = Rect::default();
+        self.hit.link_urls.clear();
 
         self.draw_calendar(f, left[0]);
         if views_h > 0 {
@@ -1046,7 +1233,7 @@ impl App {
         );
     }
 
-    fn draw_views(&self, f: &mut Frame, area: Rect) {
+    fn draw_views(&mut self, f: &mut Frame, area: Rect) {
         let items: Vec<ListItem> = self
             .views
             .iter()
@@ -1062,9 +1249,10 @@ impl App {
         let mut state = ListState::default();
         state.select(Some(self.view_cursor));
         f.render_stateful_widget(list, area, &mut state);
+        self.hit.views_offset = state.offset();
     }
 
-    fn draw_tags(&self, f: &mut Frame, area: Rect) {
+    fn draw_tags(&mut self, f: &mut Frame, area: Rect) {
         let tags = self.tag_list();
         let items: Vec<ListItem> = tags
             .iter()
@@ -1081,13 +1269,15 @@ impl App {
             state.select(Some(self.tag_cursor.min(tags.len() - 1)));
         }
         f.render_stateful_widget(list, area, &mut state);
+        self.hit.tags_offset = state.offset();
     }
 
     /// Memo list with a header row at the start of each day.
-    fn draw_list(&self, f: &mut Frame, area: Rect) {
+    fn draw_list(&mut self, f: &mut Frame, area: Rect) {
         let list = self.list();
         let cur = self.sel_pos();
         let mut items: Vec<ListItem> = Vec::new();
+        let mut row_pos: Vec<Option<usize>> = Vec::new();
         let mut row_of_selected = None;
         let mut last_day: Option<Option<NaiveDate>> = None;
         for (i, m) in list.iter().enumerate() {
@@ -1097,6 +1287,7 @@ impl App {
                     let text = format!("── {} ({}) ──", d.format("%Y-%m-%d"), weekday_ja(d));
                     let style = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
                     items.push(ListItem::new(Line::styled(text, style)));
+                    row_pos.push(None);
                 }
                 last_day = Some(day);
             }
@@ -1109,6 +1300,7 @@ impl App {
                 .unwrap_or_else(|| "--:--".into());
             let first = m.content.lines().next().unwrap_or("");
             items.push(ListItem::new(format!("{time} {first}")));
+            row_pos.push(Some(i));
         }
         let title = format!("メモ ({})", list.len());
         let widget = List::new(items)
@@ -1117,45 +1309,117 @@ impl App {
         let mut state = ListState::default();
         state.select(row_of_selected);
         f.render_stateful_widget(widget, area, &mut state);
+        self.hit.list_offset = state.offset();
+        self.hit.list_rows = row_pos;
     }
 
     fn draw_detail(&mut self, f: &mut Frame, area: Rect) {
         // Build owned values first so the borrow of `self` ends before the image is drawn.
-        let (text, url) = match self.selected_memo() {
+        let (text, url, links) = match self.selected_memo() {
             Some(m) => {
                 let time = m
                     .timestamp()
                     .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
                     .unwrap_or_default();
-                (format!("{time}\n\n{}", m.content), self.selected_image_url())
+                (
+                    format!("{time}\n\n{}", m.content),
+                    self.selected_image_url(),
+                    extract_links(&m.content),
+                )
             }
-            None => ("（条件に合うメモはありません）".to_string(), None),
+            None => ("（条件に合うメモはありません）".to_string(), None, Vec::new()),
         };
 
+        // Hidden with `i`: no image slot, so the body and links take the whole pane.
+        let url = url.filter(|_| self.show_images);
+
+        // Body, then the links box (when there are links), then the image (when there is one).
         let settled = self.image_settled();
-        let parts = if url.is_some() {
-            Layout::vertical([Constraint::Min(3), Constraint::Percentage(60)]).split(area)
+        let link_h = if links.is_empty() {
+            0
         } else {
-            Layout::vertical([Constraint::Min(0)]).split(area)
+            (links.len() as u16 + 2).min(8)
         };
+        let mut constraints = vec![Constraint::Min(3)];
+        if link_h > 0 {
+            constraints.push(Constraint::Length(link_h));
+        }
+        if url.is_some() {
+            constraints.push(Constraint::Percentage(60));
+        }
+        let parts = Layout::vertical(constraints).split(area);
+        let mut slot = parts.iter();
+
+        let body = slot.next().copied().unwrap_or(area);
         f.render_widget(
             Paragraph::new(text)
                 .wrap(Wrap { trim: false })
+                .scroll((self.detail_scroll, 0))
                 .block(frame_block("本文", false)),
-            parts[0],
+            body,
         );
+
+        if link_h > 0 {
+            let box_area = slot.next().copied().unwrap_or(area);
+            let lines: Vec<Line> = links.iter().map(|u| Line::from(u.as_str())).collect();
+            f.render_widget(
+                Paragraph::new(lines).block(frame_block("リンク（クリックで開く）", false)),
+                box_area,
+            );
+            self.hit.links = box_area;
+        } else {
+            self.hit.links = Rect::default();
+        }
+        self.hit.link_urls = links;
+
         if let Some(u) = url {
+            let img_area = slot.next().copied().unwrap_or(area);
             match self.images.get_mut(&u) {
                 Some(proto) if settled => {
-                    f.render_stateful_widget(StatefulImage::default(), parts[1], proto)
+                    f.render_stateful_widget(StatefulImage::default(), img_area, proto)
                 }
                 _ => {
                     let msg = if settled { "画像を読み込み中…" } else { "" };
-                    f.render_widget(Paragraph::new(msg), parts[1]);
+                    f.render_widget(Paragraph::new(msg), img_area);
                 }
             }
         }
     }
+}
+
+/// `http://` and `https://` links in a memo body, in order, without repeats.
+fn extract_links(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("http") {
+        let tail = &rest[i..];
+        if tail.starts_with("http://") || tail.starts_with("https://") {
+            // A link ends at the first space, non-ASCII character or closing bracket or quote.
+            let end = tail
+                .find(|c: char| !c.is_ascii_graphic() || "<>\"'`)]}".contains(c))
+                .unwrap_or(tail.len());
+            let url = tail[..end]
+                .trim_end_matches(|c: char| ",.;:!?".contains(c))
+                .to_string();
+            if url.len() > "https://".len() && !out.contains(&url) {
+                out.push(url);
+            }
+            rest = &tail[end..];
+        } else {
+            rest = &tail["http".len()..];
+        }
+    }
+    out
+}
+
+/// True when the cell (`x`, `y`) lies inside `r`.
+fn inside(r: Rect, x: u16, y: u16) -> bool {
+    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
+}
+
+/// Row of `y` inside a bordered pane, counted from the first row below the top border.
+fn row_in(r: Rect, y: u16) -> usize {
+    y.saturating_sub(r.y + 1) as usize
 }
 
 /// A rectangle of `w_pct` × `h_pct` percent of `area`, centered.

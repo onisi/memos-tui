@@ -4,6 +4,10 @@ mod model;
 mod views;
 
 use anyhow::{Context, Result};
+use crossterm::{
+    event::{DisableMouseCapture, EnableMouseCapture},
+    execute,
+};
 use ratatui_image::picker::{Picker, ProtocolType};
 
 fn main() -> Result<()> {
@@ -23,7 +27,15 @@ fn main() -> Result<()> {
     };
 
     let mut terminal = ratatui::init();
+    // Clicks and the wheel. The mouse is released again on exit and on panic.
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        prev_hook(info);
+    }));
     let result = app::App::new(client, picker).run(&mut terminal);
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
 }

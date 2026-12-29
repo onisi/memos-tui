@@ -18,7 +18,8 @@ struct File {
 
 /// `~/.config/memos-tui/views.toml`
 pub fn path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
+    // Windows has no HOME by default; its home folder is USERPROFILE.
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     Some(PathBuf::from(home).join(".config/memos-tui/views.toml"))
 }
 
